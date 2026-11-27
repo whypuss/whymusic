@@ -1,0 +1,268 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-unit:
+    name: Static Check, Typecheck & Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Ensure shellcheck is installed
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq shellcheck >/dev/null
+          fi
+
+      - name: Run static quality & contract checks
+        run: pnpm test:static
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: TypeScript typecheck
+        run: pnpm typecheck
+
+      - name: Run unit tests
+        run: pnpm test:unit
+
+  web-cf-and-server:
+    name: Web, CF Worker & Server E2E
+    needs: lint-and-unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Cloudflare bundle & zip
+        run: pnpm build:zip
+
+      - name: Run artifact, Worker & server E2E tests
+        run: pnpm test:e2e
+
+      - name: Upload Cloudflare Pages zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: musicweb-cf-zip
+          path: dist-cf/musicweb-cf.zip
+          retention-days: 7
+
+  docker-verify:
+    name: Docker Build & Smoke Test
+    needs: lint-and-unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compute build stamp
+        id: stamp
+        run: |
+          STAMP="$(git rev-parse --short HEAD) · $(date -u '+%m-%d %H:%M')"
+          echo "stamp=${STAMP}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          load: true
+          tags: whymusic:ci
+          build-args: |
+            BUILD_STAMP=${{ steps.stamp.outputs.stamp }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Container smoke test
+        env:
+          EXPECTED_STAMP: ${{ steps.stamp.outputs.stamp }}
+        run: |
+          set -euo pipefail
+          CID=""
+          cleanup() {
+            if [[ -n "$CID" ]]; then
+              docker rm -f "$CID" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup EXIT
+
+          CID="$(docker run -d -p 18788:8788 -e HOST=0.0.0.0 whymusic:ci)"
+
+          ready=0
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18788/healthz | grep -qx 'ok'; then
+              ready=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [[ "$ready" -ne 1 ]]; then
+            echo "✘ Container failed healthz check" >&2
+            docker logs "$CID" >&2 || true
+            exit 1
+          fi
+          echo "✓ /healthz returned ok"
+
+          VER_JSON="$(curl -fsS http://127.0.0.1:18788/api/version)"
+          echo "  /api/version -> ${VER_JSON}"
+          node -e '
+            const data = JSON.parse(process.argv[1]);
+            const expected = process.argv[2];
+            if (data.worker !== expected || data.sync !== true) {
+              console.error("Unexpected /api/version:", data, "expected:", expected);
+              process.exit(1);
+            }
+          ' "$VER_JSON" "$EXPECTED_STAMP"
+          echo "✓ /api/version matches BUILD_STAMP"
+
+          curl -fsS http://127.0.0.1:18788/ | grep -qi '<!doctype html>'
+          echo "✓ / serves frontend HTML"
+
+          SSRF_CODE="$(curl -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:18788/api/proxy?url=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F')"
+          if [[ "$SSRF_CODE" != "403" ]]; then
+            echo "✘ Expected SSRF 403, got ${SSRF_CODE}" >&2
+            exit 1
+          fi
+          echo "✓ /api/proxy blocks SSRF metadata target (403)"
+
+  android-apk:
+    name: Android Debug APK Build
+    needs: lint-and-unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Accept Android SDK licenses
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          if [[ -x "$SDKMANAGER" ]]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          fi
+          chmod +x android/gradlew
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Android debug APK
+        run: pnpm build:apk
+
+      - name: Verify APK contents & zero-source invariant
+        run: |
+          set -euo pipefail
+          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          [[ -s "$APK" ]]
+          ENTRIES="$(unzip -Z1 "$APK")"
+          grep -qx 'assets/public/index.html' <<< "$ENTRIES"
+          if grep -Eq '^assets/public/(plugins|sources)/' <<< "$ENTRIES"; then
+            echo "✘ APK unexpectedly contains bundled source plugins" >&2
+            exit 1
+          fi
+          ls -lh "$APK"
+
+      - name: Upload Android debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: whymusic-android-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 7
+
+  ci-gate:
+    name: CI Gate
+    needs: [lint-and-unit, web-cf-and-server, docker-verify, android-apk]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce all required CI jobs passed
+        run: |
+          {
+            echo "### WhyMusic CI Summary"
+            echo ""
+            echo "| Job | Result |"
+            echo "|---|---|"
+            echo "| Static Check, Typecheck & Unit Tests | \`${{ needs.lint-and-unit.result }}\` |"
+            echo "| Web, CF Worker & Server E2E | \`${{ needs.web-cf-and-server.result }}\` |"
+            echo "| Docker Build & Smoke Test | \`${{ needs.docker-verify.result }}\` |"
+            echo "| Android Debug APK Build | \`${{ needs.android-apk.result }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "${{ needs.lint-and-unit.result }}" != "success" \
+             || "${{ needs.web-cf-and-server.result }}" != "success" \
+             || "${{ needs.docker-verify.result }}" != "success" \
+             || "${{ needs.android-apk.result }}" != "success" ]]; then
+            echo "✘ CI Gate blocked: one or more verification jobs failed." >&2
+            exit 1
+          fi
+          echo "✓ CI Gate passed: all verification jobs green."

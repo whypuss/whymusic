@@ -274,6 +274,33 @@ curl -s https://你的站/api/version
 
 ---
 
+## 自動化 CI/CD 流水線（GitHub Actions）
+
+專案在 `.github/workflows/` 內建三條流水線：
+
+| 流水線 | 觸發條件 | 執行內容 |
+|---|---|---|
+| `CI` (`ci.yml`) | 推送 / PR 至 `main`、手動觸發 | 靜態語法與零音源守衛、TypeScript 型別檢查、單元測試、`pnpm build:zip` + `_worker.js` / `server.mjs` E2E、Docker 建置與容器冒煙測試、Android Debug APK 編譯驗證 |
+| `Release CD` (`release.yml`) | 推送 `v*` 標籤、手動觸發（預設 `dry_run=true`） | 版號一致性檢查、建置 `musicweb-cf.zip` 與 `whymusic-<tag>.apk`、生成 `SHA256SUMS.txt`、推送多架構 Docker 映像至 `ghcr.io/whypuss/whymusic`、自動發佈 GitHub Release |
+| `Deploy Cloudflare Pages` (`deploy-cf.yml`) | 推送前端/腳本變更至 `main`、手動觸發 | 若設定 Cloudflare Secrets，自動執行檢查並以 Wrangler 部署至 Cloudflare Pages（未設定時優雅跳過） |
+
+### 可選 Secrets 設定（GitHub Settings → Secrets and variables → Actions）
+
+- **Android 正式簽名（未設定時 Release 自動退回可側載的 Debug 簽名版）**：
+  - `ANDROID_KEYSTORE_BASE64`：正式 `.jks` 金鑰檔的 Base64 編碼（`base64 -w0 release.jks`）
+  - `ANDROID_STORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`
+- **Cloudflare Pages 自動部署**：
+  - `CLOUDFLARE_API_TOKEN`（需具備 `Cloudflare Pages: Edit` 權限）
+  - `CLOUDFLARE_ACCOUNT_ID`
+  - 可選 Repository Variable：`CF_PAGES_PROJECT`（預設 `whymusicweb`）
+
+### 發佈新版本
+
+1. 更新 `android/app/build.gradle` 的 `versionName` 與 `versionCode`（公式：`主*10000 + 次*100 + 修訂`）
+2. 提交並推送對應的 Git Tag（例如 `git tag v1.10.12 && git push origin v1.10.12`），`Release CD` 將自動驗收並發佈全部產物。
+
+---
+
 ## License
 
 MIT

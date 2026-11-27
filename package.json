@@ -15,7 +15,11 @@
     "build:cf": "node scripts/build-cf.mjs",
     "build:zip": "node scripts/build-cf.mjs && node scripts/build-cf-zip.mjs",
     "deploy:cf": "pnpm build:cf && cd packages/web && wrangler pages deploy dist --project-name=whymusicweb --branch=main --commit-dirty=true",
-    "build:apk": "node scripts/build-apk.mjs"
+    "build:apk": "node scripts/build-apk.mjs",
+    "test:static": "bash tests/ci/static-check.sh",
+    "test:unit": "node --test tests/ci/shared.test.mjs",
+    "test:e2e": "node --test tests/ci/artifacts.test.mjs tests/ci/server.e2e.test.mjs",
+    "test": "pnpm test:unit && pnpm test:e2e"
   },
   "devDependencies": {
     "@capacitor/cli": "^8.5.0",

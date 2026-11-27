@@ -1,0 +1,120 @@
+name: Deploy Cloudflare Pages
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'packages/web/**'
+      - 'scripts/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - 'wrangler.toml'
+      - '.github/workflows/deploy-cf.yml'
+  workflow_dispatch:
+    inputs:
+      project_name:
+        description: 'Cloudflare Pages 專案名稱（預設讀變數 CF_PAGES_PROJECT 或 whymusicweb）'
+        required: false
+        default: ''
+      branch:
+        description: '部署分支（預設 main）'
+        required: false
+        default: 'main'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-cf-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: Build & Deploy to Cloudflare Pages
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check Cloudflare credentials
+        id: check
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [[ -n "$CF_TOKEN" && -n "$CF_ACCOUNT" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Cloudflare Pages 自動部署已跳過"
+              echo ""
+              echo "尚未在倉庫 Secrets 設定 \`CLOUDFLARE_API_TOKEN\` 與 \`CLOUDFLARE_ACCOUNT_ID\`。"
+              echo "至 **Settings → Secrets and variables → Actions** 新增這兩項後，每次推送 \`main\` 將自動建置並部署至 Cloudflare Pages。"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Checkout
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        if: steps.check.outputs.enabled == 'true'
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        if: steps.check.outputs.enabled == 'true'
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify TypeScript, CF bundle & E2E before deploy
+        if: steps.check.outputs.enabled == 'true'
+        run: |
+          pnpm typecheck
+          pnpm test:unit
+          pnpm build:zip
+          pnpm test:e2e
+
+      - name: Deploy via Wrangler Pages
+        if: steps.check.outputs.enabled == 'true'
+        id: deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PROJECT_NAME: ${{ inputs.project_name || vars.CF_PAGES_PROJECT || 'whymusicweb' }}
+          DEPLOY_BRANCH: ${{ inputs.branch || 'main' }}
+        run: |
+          set -euo pipefail
+          # 在 packages/web 目錄執行，確保讀取 packages/web/wrangler.toml 的 SYNC KV 綁定
+          cd packages/web
+          OUT="$(npx --yes wrangler@3 pages deploy dist \
+            --project-name="$PROJECT_NAME" \
+            --branch="$DEPLOY_BRANCH" \
+            --commit-dirty=true 2>&1)"
+          echo "$OUT"
+          URL="$(grep -Eo 'https://[a-zA-Z0-9.-]+\.pages\.dev' <<< "$OUT" | head -n1 || true)"
+          echo "url=${URL}" >> "$GITHUB_OUTPUT"
+
+      - name: Post-deploy /api/version verification
+        if: steps.check.outputs.enabled == 'true' && steps.deploy.outputs.url != ''
+        env:
+          DEPLOY_URL: ${{ steps.deploy.outputs.url }}
+        run: |
+          set -euo pipefail
+          sleep 3
+          VER_JSON="$(curl -fsS "${DEPLOY_URL}/api/version")"
+          echo "✓ 線上驗證通過：${DEPLOY_URL}/api/version -> ${VER_JSON}"
+          {
+            echo "### Cloudflare Pages 部署完成"
+            echo ""
+            echo "- URL: ${DEPLOY_URL}"
+            echo "- \`/api/version\`: \`${VER_JSON}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
