@@ -281,6 +281,7 @@ curl -s https://你的站/api/version
 | 流水線 | 觸發條件 | 執行內容 |
 |---|---|---|
 | `CI` (`ci.yml`) | 推送 / PR 至 `main`、手動觸發 | 靜態語法與零音源守衛、TypeScript 型別檢查、單元測試、`pnpm build:zip` + `_worker.js` / `server.mjs` E2E、Docker 建置與容器冒煙測試、Android Debug APK 編譯驗證 |
+| `Android APK Build & Release` (`android-apk.yml`) | 推送前端/Android 變更至 `main`、手動觸發 | 優先使用正式簽名 Secrets 編譯 Release APK（未配置時降級 Debug 版）、驗證零音源契約與 SHA256、上傳 Actions Artifact 並更新 `nightly-apk` 滾動預發佈 |
 | `Release CD` (`release.yml`) | 推送 `v*` 標籤、手動觸發（預設 `dry_run=true`） | 版號一致性檢查、建置 `musicweb-cf.zip` 與 `whymusic-<tag>.apk`、生成 `SHA256SUMS.txt`、推送多架構 Docker 映像至 `ghcr.io/whypuss/whymusic`、自動發佈 GitHub Release |
 | `Deploy Cloudflare Pages` (`deploy-cf.yml`) | 推送前端/腳本變更至 `main`、手動觸發 | 若設定 Cloudflare Secrets，自動執行檢查並以 Wrangler 部署至 Cloudflare Pages（未設定時優雅跳過） |
 

@@ -1,0 +1,212 @@
+name: Android APK Build & Release
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'packages/web/**'
+      - 'android/**'
+      - 'scripts/build-apk.mjs'
+      - 'scripts/build-stamp.mjs'
+      - 'capacitor.config.json'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - '.github/workflows/android-apk.yml'
+  workflow_dispatch:
+    inputs:
+      publish_prerelease:
+        description: '是否同步更新 GitHub Pre-release (nightly-apk) 的最新 APK'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-publish-apk:
+    name: Build & Publish Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Accept Android SDK licenses
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          if [[ -x "$SDKMANAGER" ]]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          fi
+          chmod +x android/gradlew
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Resolve version and build stamp
+        id: meta
+        run: |
+          set -euo pipefail
+          VERSION_NAME="$(node -e '
+            const fs = require("node:fs");
+            const s = fs.readFileSync("android/app/build.gradle", "utf8");
+            const m = s.match(/\bversionName\s+"([^"]+)"/);
+            if (!m) process.exit(1);
+            process.stdout.write(m[1]);
+          ')"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          BUILD_STAMP="${SHORT_SHA} · $(date -u '+%m-%d %H:%M')"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "build_stamp=${BUILD_STAMP}" >> "$GITHUB_OUTPUT"
+          echo "✓ Version: v${VERSION_NAME} | Commit: ${SHORT_SHA} | Stamp: ${BUILD_STAMP}"
+
+      - name: Build Android APK
+        id: build
+        env:
+          BUILD_STAMP: ${{ steps.meta.outputs.build_stamp }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$ANDROID_KEYSTORE_BASE64" && -n "$ANDROID_STORE_PASSWORD" && -n "$ANDROID_KEY_ALIAS" && -n "$ANDROID_KEY_PASSWORD" ]]; then
+            echo "▸ 偵測到正式簽名 Secrets，建置 Release 簽名版 APK"
+            KEYSTORE_PATH="${RUNNER_TEMP}/whymusic-release.jks"
+            KEY_PROPS_PATH="${RUNNER_TEMP}/key.properties"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            chmod 600 "$KEYSTORE_PATH"
+            printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+              "$KEYSTORE_PATH" "$ANDROID_STORE_PASSWORD" "$ANDROID_KEY_ALIAS" "$ANDROID_KEY_PASSWORD" > "$KEY_PROPS_PATH"
+            chmod 600 "$KEY_PROPS_PATH"
+            WHYMUSIC_KEY_PROPS="$KEY_PROPS_PATH" pnpm build:apk release
+            SRC_APK="android/app/build/outputs/apk/release/app-release.apk"
+            echo "signing_mode=release" >> "$GITHUB_OUTPUT"
+          else
+            echo "▸ 未配置 Android 簽名 Secrets，建置可側載 Debug 簽名版 APK"
+            pnpm build:apk
+            SRC_APK="android/app/build/outputs/apk/debug/app-debug.apk"
+            echo "signing_mode=debug" >> "$GITHUB_OUTPUT"
+          fi
+          echo "src_apk=${SRC_APK}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify APK contract & package release bundle
+        env:
+          SRC_APK: ${{ steps.build.outputs.src_apk }}
+          SIGNING_MODE: ${{ steps.build.outputs.signing_mode }}
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          BUILD_STAMP: ${{ steps.meta.outputs.build_stamp }}
+        run: |
+          set -euo pipefail
+          [[ -s "$SRC_APK" ]]
+          ENTRIES="$(unzip -Z1 "$SRC_APK")"
+          grep -qx 'assets/public/index.html' <<< "$ENTRIES"
+          if grep -Eq '^assets/public/(plugins|sources)/' <<< "$ENTRIES"; then
+            echo "✘ APK 不應包含任何內建音源檔案" >&2
+            exit 1
+          fi
+
+          mkdir -p apk-dist
+          VERSIONED_NAME="whymusic-v${VERSION_NAME}-${SHORT_SHA}.apk"
+          cp "$SRC_APK" "apk-dist/whymusic-latest.apk"
+          cp "$SRC_APK" "apk-dist/${VERSIONED_NAME}"
+
+          (
+            cd apk-dist
+            sha256sum "whymusic-latest.apk" "${VERSIONED_NAME}" > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+          ls -lh apk-dist
+
+          if [[ "$SIGNING_MODE" == "release" ]]; then
+            SIGN_DESC="release（正式簽名版，支援直接覆蓋升級安裝）"
+          else
+            SIGN_DESC="debug（可側載測試版）"
+          fi
+
+          {
+            echo "### WhyMusic Android APK Build"
+            echo ""
+            echo "- Version: \`v${VERSION_NAME}\`"
+            echo "- Commit: \`${SHORT_SHA}\` (\`${BUILD_STAMP}\`)"
+            echo "- Signing Mode: \`${SIGNING_MODE}\`"
+            echo ""
+            echo '```text'
+            cat apk-dist/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          SIGN_DESC="$SIGN_DESC" node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const sums = fs.readFileSync("apk-dist/SHA256SUMS.txt", "utf8").trim();
+            const body = [
+              "由 `Android APK Build & Release` 流水線自動建置的最新 `main` 分支 Android APK。",
+              "",
+              `- **版本**：\`v${process.env.VERSION_NAME}\``,
+              `- **Commit**：\`${process.env.SHORT_SHA}\`（建置戳記：\`${process.env.BUILD_STAMP}\`）`,
+              `- **簽名模式**：${process.env.SIGN_DESC}`,
+              "- **檔案清單**：`whymusic-latest.apk`、`SHA256SUMS.txt`",
+              "",
+              "```text",
+              sums,
+              "```",
+              ""
+            ].join("\n");
+            fs.writeFileSync(path.join(process.env.RUNNER_TEMP, "RELEASE_BODY.md"), body, "utf8");
+          '
+
+      - name: Clean up temporary keystore files
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/whymusic-release.jks" "${RUNNER_TEMP}/key.properties"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: whymusic-android-apk
+          path: apk-dist/
+          retention-days: 14
+
+      - name: Publish rolling Pre-release (nightly-apk)
+        if: github.event_name == 'push' || inputs.publish_prerelease != false
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: nightly-apk
+          target_commitish: main
+          name: WhyMusic Android APK (Latest Main)
+          prerelease: true
+          make_latest: false
+          body_path: ${{ runner.temp }}/RELEASE_BODY.md
+          files: |
+            apk-dist/whymusic-latest.apk
+            apk-dist/SHA256SUMS.txt
