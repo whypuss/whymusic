@@ -702,9 +702,19 @@ export default function AppleUI({ app }: { app: MusicApp }) {
               </div>
               {recommendLoading && recommendSongs.length === 0 && <EmptyState text={t('載入中…')} />}
               {!recommendLoading && recommendSongs.length === 0 && (
-                <EmptyState text={recommendUnsupported
-                  ? t('推薦需要音源，請到「設置」頁安裝。')
-                  : t('尚無推薦曲目。')} />
+                recommendUnsupported ? (
+                  <EmptyState text={t('推薦需要音源，請到「設置」頁安裝。')} />
+                ) : (
+                  <div className="px-4 py-12 text-center">
+                    <p className="text-[14px] text-white/40">{t('暫時無法取得此分類曲目，請重試或切換其他分類。')}</p>
+                    <button
+                      onClick={refreshRecommend}
+                      className="mt-3 px-4 py-1.5 rounded-full bg-white/10 text-[13px] text-white/80 hover:bg-white/15 active:opacity-70 transition"
+                    >
+                      {t('重新載入')}
+                    </button>
+                  </div>
+                )
               )}
               <div className="divide-y divide-white/[0.06]">
                 {recommendSongs.map(item => (

@@ -152,6 +152,55 @@ export const RECOMMEND_CATEGORIES: { value: RecommendCategory; label: string }[]
   { value: 'western', label: '歐美' },
 ]
 
+/**
+ * 各分類的關鍵字探索備援池。
+ * 當新音源不實作 getRecommend、或單一榜單上游暫時取不到資料時，從此表
+ * 依日期與刷新次數輪流挑關鍵字交給已啟用音源 search() 探索曲目。
+ */
+const RECOMMEND_FALLBACK_QUERIES: Record<RecommendCategory, string[]> = {
+  hot: ['周杰倫', '陳奕迅', '林俊傑', '鄧紫棋', 'Taylor Swift', 'IU', '流行熱歌', '熱門單曲'],
+  cantonese: ['陳奕迅', '張敬軒', 'Beyond', '張學友', '林家謙', '容祖兒', '楊千嬅', '古巨基'],
+  cpop: ['周杰倫', '林俊傑', '鄧紫棋', '五月天', '告五人', '薛之謙', '毛不易', '孫燕姿'],
+  kpop: ['IU', 'BLACKPINK', 'NewJeans', 'aespa', 'BTS', 'TWICE', 'BIGBANG', 'SEVENTEEN'],
+  western: ['Taylor Swift', 'The Weeknd', 'Coldplay', 'Bruno Mars', 'Ed Sheeran', 'Adele', 'Maroon 5', 'Billie Eilish'],
+}
+
+/** 歸一化歌名/歌手用於去重與比對：去括號註記、去標點空白、轉小寫 */
+const normalizeTitle = (text: string): string =>
+  String(text || '')
+    .toLowerCase()
+    .replace(/[（([【].*?[)）\]】]/g, '')
+    .replace(/[\s\-_·・,，.。!！?？'"'"、/\\|&+]/g, '')
+
+const dedupeRecommendSongs = (items: MusicItem[]): MusicItem[] => {
+  const seenIds = new Set<string>()
+  const seenNames = new Set<string>()
+  const out: MusicItem[] = []
+  for (const item of items) {
+    if (!item || !item.id) continue
+    const idKey = `${item.platform || ''}::${item.id}`
+    const nameKey = `${normalizeTitle(item.title)}::${normalizeTitle(item.artist)}`
+    if (seenIds.has(idKey)) continue
+    if (item.title && seenNames.has(nameKey)) continue
+    seenIds.add(idKey)
+    if (item.title) seenNames.add(nameKey)
+    out.push(item)
+  }
+  return out
+}
+
+/** 輪流從各搜尋結果桶中各取一首交錯合併並去重，避免同一歌手霸佔前段清單 */
+const interleaveRecommendBuckets = (buckets: MusicItem[][]): MusicItem[] => {
+  const interleaved: MusicItem[] = []
+  const maxLen = Math.max(0, ...buckets.map(b => b.length))
+  for (let idx = 0; idx < maxLen; idx++) {
+    for (const bucket of buckets) {
+      if (bucket[idx]) interleaved.push(bucket[idx])
+    }
+  }
+  return dedupeRecommendSongs(interleaved)
+}
+
 export type PlayMode = 'auto' | 'one' | 'off'
 const PLAY_MODE_ORDER: PlayMode[] = ['auto', 'one', 'off']
 export const PLAY_MODE_ICON: Record<PlayMode, string> = { auto: '🔁', one: '🔂', off: '➡️' }
@@ -227,7 +276,14 @@ const STORAGE_RECOMMEND_CACHE = 'musicfree-recommend-cache'
  */
 const RECOMMEND_TTL = 24 * 60 * 60 * 1000
 
-type RecommendCacheEntry = { at: number; songs: MusicItem[]; caption?: string }
+type RecommendCacheEntry = { at: number; songs: MusicItem[]; caption?: string; pluginSig?: string }
+
+const enabledPluginsSignature = (): string =>
+  pluginManager
+    .getEnabledPlugins()
+    .map(p => `${p.name}@${(p as any).version || ''}`)
+    .sort()
+    .join('|')
 
 /**
  * 背景重抓的最小間隔。
@@ -257,15 +313,17 @@ const readRecommendCache = (
     // 整批歌來自同一個音源，驗第一首就夠。
     const producer = hit.songs[0]?.platform
     const producerInstalled = !producer || !!pluginManager.getPlugin(producer)
+    const sig = enabledPluginsSignature()
+    const sigChanged = !!(hit.pluginSig && sig && hit.pluginSig !== sig)
     return {
       songs: hit.songs,
       caption: hit.caption,
-      // 太舊就不值得拿來墊檔了，寧可轉圈等新的
+      // 太舊或來源音源不存在就不拿來墊檔了，寧可轉圈等新的
       usable: age < RECOMMEND_TTL && producerInstalled,
-      // 過了最小間隔就重抓；**換日一定重抓** —— 那是輪替換一段歌的時刻，
-      // 差幾分鐘也要跟上，不然使用者早上開 app 看到的還是昨天那批。
+      // 過了最小間隔、換日、或啟用中的音源清單變動 → 重抓
       shouldRevalidate: age > RECOMMEND_REVALIDATE_MS
-        || rotateBucketOf(hit.at) !== rotateBucketOf(Date.now()),
+        || rotateBucketOf(hit.at) !== rotateBucketOf(Date.now())
+        || sigChanged,
     }
   } catch {
     return null
@@ -311,7 +369,7 @@ const writeRecommendCache = (
 ) => {
   try {
     const all = JSON.parse(localStorage.getItem(STORAGE_RECOMMEND_CACHE) || '{}')
-    all[category] = { at: Date.now(), songs, caption }
+    all[category] = { at: Date.now(), songs, caption, pluginSig: enabledPluginsSignature() }
     localStorage.setItem(STORAGE_RECOMMEND_CACHE, JSON.stringify(all))
   } catch (e) {
     // 配額滿或關閉了儲存：快取只是加速，寫不進去不該影響功能
@@ -608,6 +666,8 @@ export function useMusicApp() {
   const [recommendLoading, setRecommendLoading] = useState(false)
   // 沒有任何已啟用插件、或插件不提供推薦 → 要能區分於「推薦回空清單」
   const [recommendUnsupported, setRecommendUnsupported] = useState(false)
+  // 防止快速切換分類時舊請求晚到覆蓋新分類的狀態
+  const recommendReqIdRef = useRef(0)
   // 專輯/歌單詳情頁
   const [albumDetail, setAlbumDetail] = useState<MusicItem | null>(null)
   const [albumTracks, setAlbumTracks] = useState<MusicItem[]>([])
@@ -1204,15 +1264,56 @@ export function useMusicApp() {
       const prefetched = exclude.length === 0 && prefetchRef.current?.key === queueKey(item)
         ? prefetchRef.current
         : null
-      const media = prefetched
-        ? { url: prefetched.url, source: prefetched.source }
-        : await pluginManager.getMediaSource(
+      let media: { url: string; source?: string } | null = null
+      let mediaError: unknown = null
+      if (prefetched) {
+        media = { url: prefetched.url, source: prefetched.source }
+      } else {
+        try {
+          media = await pluginManager.getMediaSource(
             plugin,
             exclude.length > 0 ? { ...item, _exclude: exclude } : item,
             qualityRef.current,
           )
+        } catch (err) {
+          mediaError = err
+        }
+      }
+      // 異源 ID 播放救援：若曲目來自跨源推薦或舊收藏導致原 ID 在當前音源失效，
+      // 以歌名＋歌手在當前音源重新搜尋匹配曲目再取得播放網址
+      if (!media?.url && exclude.length === 0 && typeof plugin.search === 'function' && item.title) {
+        try {
+          const searchKw = [item.title, item.artist].filter(Boolean).join(' ')
+          const candidates = await pluginManager.searchForPlugin(plugin.name, searchKw, 'music', 1)
+          const normTitle = normalizeTitle(item.title)
+          const normArtist = normalizeTitle(item.artist)
+          const top = candidates.slice(0, 5)
+          const matched =
+            top.find(c => normalizeTitle(c.title) === normTitle && (!normArtist || !c.artist || normalizeTitle(c.artist).includes(normArtist) || normArtist.includes(normalizeTitle(c.artist))))
+            || top.find(c => normalizeTitle(c.title) === normTitle)
+            || top.find(c => {
+              const ct = normalizeTitle(c.title)
+              const ca = normalizeTitle(c.artist)
+              const titleOk = !!normTitle && !!ct && (ct.includes(normTitle) || normTitle.includes(ct))
+              const artistOk = !normArtist || !ca || ca.includes(normArtist) || normArtist.includes(ca)
+              return titleOk && artistOk
+            })
+          if (matched) {
+            const rescued = await pluginManager.getMediaSource(plugin, matched, qualityRef.current)
+            if (rescued?.url) {
+              media = rescued
+              mediaError = null
+            }
+          }
+        } catch (rescueErr) {
+          console.warn(`[play] 異源重搜救援失敗 (${item.title}):`, rescueErr)
+        }
+      }
       prefetchRef.current = null
-      if (!media?.url) throw new Error(t('音源沒有回傳可播放的 URL'))
+      if (!media?.url) {
+        if (mediaError) throw mediaError
+        throw new Error(t('音源沒有回傳可播放的 URL'))
+      }
       usedSource = media.source || item.subSource
 
       // 播放前就把 metadata 設好 —— Android 是在取得 audio focus 的那一刻讀它，
@@ -1339,6 +1440,8 @@ export function useMusicApp() {
     category: RecommendCategory,
     opts: { force?: boolean } = {},
   ) => {
+    const reqId = ++recommendReqIdRef.current
+    const seed = readRecommendSeed(category)
     setRecommendCategory(category)
     localStorage.setItem(STORAGE_RECOMMEND_CAT, category)
     setRecommendUnsupported(false)
@@ -1350,32 +1453,28 @@ export function useMusicApp() {
     const cached = hit && hit.usable ? hit : null
     if (cached && opts.force) {
       // 刷新：就地換一批。池子夠大時每次挑出來的 80 首都不一樣
-      setRecommendSongs(pickRecommendWindow(cached.songs, category, readRecommendSeed(category)))
+      setRecommendSongs(pickRecommendWindow(cached.songs, category, seed))
       setRecommendCaption(cached.caption || '')
       setRecommendLoading(false)
       // 不 return：順手在背景抓一份新池子，下次刷新的素材更新
     } else if (cached) {
-      // 先給畫面。不轉圈 —— 使用者要的是「馬上看到歌」。
-      //
-      // 然後**一定**在背景重抓，不看快取新不新鮮：快取的用途是「瞬間有東西看」，
-      // 不是「省下請求」。原本新鮮就直接 return，等於清單被凍結整個 TTL —— 開十次
-      // app 看到的是同一批歌，那正是使用者說的「更新頻率太慢」。
-      // 一次重抓約 24KB，換來每次打開都是最新的榜單，很划算。
-      setRecommendSongs(pickRecommendWindow(cached.songs, category, readRecommendSeed(category)))
+      setRecommendSongs(pickRecommendWindow(cached.songs, category, seed))
       setRecommendCaption(cached.caption || '')
       setRecommendLoading(false)
-      // 還在最小間隔內、而且沒跨日 → 手上這份就是該顯示的，不必再打上游
+      // 還在最小間隔內、沒跨日且啟用音源未變動 → 手上這份就是該顯示的，不必再打上游
       if (!cached.shouldRevalidate) return
       // 失敗就繼續用舊的，總比空白好
     } else {
       // 沒快取才清空並轉圈。切分類時若留著上一個分類的歌，
       // 使用者會看到錯的清單，點下去播的也是那一首
       setRecommendSongs([])
+      setRecommendCaption('')
       setRecommendLoading(true)
     }
 
     try {
       await waitForPlugins()
+      if (reqId !== recommendReqIdRef.current) return
       const enabled = pluginManager.getEnabledPlugins()
       if (enabled.length === 0) {
         if (!cached) setRecommendUnsupported(true)
@@ -1384,13 +1483,13 @@ export function useMusicApp() {
       let songs: MusicItem[] = []
       let caption = ''
       let supported = false
+
+      // 第 1 層：逐一呼叫已啟用插件的 getRecommend
       for (const plugin of enabled) {
+        if (reqId !== recommendReqIdRef.current) return
         try {
-          // 要一個池子而不是剛好 80 首 —— 刷新是從池子裡重洗，不是重打網路。
-          // seed 照樣傳給音源（新版音源會連上游那批也換掉），但**換批不靠它**：
-          // 舊音源忽略 seed 也沒關係，池子在 app 手上。
           const res = await pluginManager.getRecommendForPlugin(
-            plugin.name, category, RECOMMEND_POOL, readRecommendSeed(category),
+            plugin.name, category, RECOMMEND_POOL, seed,
           )
           if (res === null) continue  // 該插件不提供推薦
           supported = true
@@ -1401,10 +1500,84 @@ export function useMusicApp() {
           console.error(`[recommend] ${plugin.name} 失敗:`, e)
         }
       }
+      songs = dedupeRecommendSongs(songs)
+
+      // 第 2 層：優先使用已啟用音源自身的 search() 探索（確保每首歌皆有該新音源原生可播 ID，網頁與 APK 一致）
+      if (songs.length === 0) {
+        const queries = RECOMMEND_FALLBACK_QUERIES[category] || RECOMMEND_FALLBACK_QUERIES.hot
+        const searchablePlugins = enabled.filter(p => typeof p.search === 'function')
+        if (searchablePlugins.length > 0 && queries.length > 0) {
+          const dayBucket = rotateBucketOf(Date.now())
+          const maxQueries = Math.min(4, queries.length)
+          const pickedQueries: string[] = []
+          for (let i = 0; i < maxQueries; i++) {
+            const q = queries[(dayBucket + seed + i) % queries.length]
+            if (!pickedQueries.includes(q)) pickedQueries.push(q)
+          }
+          const searchBuckets: MusicItem[][] = []
+          let nonEmptyBuckets = 0
+          for (const q of pickedQueries) {
+            for (const plugin of searchablePlugins) {
+              if (reqId !== recommendReqIdRef.current) return
+              try {
+                const found = await pluginManager.searchForPlugin(plugin.name, q, 'music', 1)
+                if (found.length > 0) {
+                  searchBuckets.push(found)
+                  nonEmptyBuckets++
+                }
+              } catch (e) {
+                console.warn(`[recommend] 搜尋探索 "${q}" (${plugin.name}) 失敗:`, e)
+              }
+            }
+            if (nonEmptyBuckets >= 2 && interleaveRecommendBuckets(searchBuckets).length >= 40) break
+          }
+          songs = interleaveRecommendBuckets(searchBuckets)
+          if (songs.length > 0) {
+            supported = true
+            const catLabel = RECOMMEND_CATEGORIES.find(c => c.value === category)?.label || category
+            caption = t('由當前音源依「{label}」關鍵字探索', { label: t(catLabel) })
+          }
+        }
+      }
+
+      // 第 3 層：最後保底 — 網頁版後端 /api/recommend（當音源既無 getRecommend 又搜尋無結果時兜底顯示榜單）
+      if (songs.length === 0 && !isNative()) {
+        if (reqId !== recommendReqIdRef.current) return
+        try {
+          const resp = await fetch(
+            `/api/recommend?cat=${encodeURIComponent(category)}&limit=${RECOMMEND_POOL}&seed=${seed}`,
+          )
+          if (resp.ok) {
+            const payload: any = await resp.json()
+            const list: MusicItem[] = Array.isArray(payload) ? payload : (payload?.data || [])
+            if (list.length > 0) {
+              const targetPlatform = enabled[0].name
+              songs = dedupeRecommendSongs(
+                list.map(item => ({
+                  ...item,
+                  platform: targetPlatform,
+                })),
+              )
+              if (!caption && typeof payload?.caption === 'string') caption = payload.caption
+              supported = true
+            }
+          }
+        } catch (e) {
+          console.warn('[recommend] 後端備援失敗:', e)
+        }
+      }
+
+      if (reqId !== recommendReqIdRef.current) return
+      if (!supported) {
+        supported = enabled.some(
+          p => typeof (p as any).getRecommend === 'function' || typeof p.search === 'function',
+        )
+      }
+
       // 抓到東西才覆蓋畫面與快取。空結果不要蓋掉手上可用的舊清單。
       // 存進快取的是**整個池子**，畫面顯示的是從它挑出的那 80 首。
       if (songs.length > 0) {
-        setRecommendSongs(pickRecommendWindow(songs, category, readRecommendSeed(category)))
+        setRecommendSongs(pickRecommendWindow(songs, category, seed))
         setRecommendCaption(caption)
         writeRecommendCache(category, songs, caption)
       } else if (!cached) {
@@ -1413,6 +1586,7 @@ export function useMusicApp() {
       }
       if (!cached || songs.length > 0) setRecommendUnsupported(!supported)
     } catch (e) {
+      if (reqId !== recommendReqIdRef.current) return
       console.error('Load recommend failed:', e)
       // 有舊清單就留著，只在完全沒東西可顯示時才報錯給使用者
       if (!cached) {
@@ -1420,7 +1594,9 @@ export function useMusicApp() {
         showNotification(t('載入推薦失敗: {msg}', { msg: e instanceof Error ? e.message : String(e) }), 'error')
       }
     } finally {
-      setRecommendLoading(false)
+      if (reqId === recommendReqIdRef.current) {
+        setRecommendLoading(false)
+      }
     }
   }, [])
 
@@ -1516,13 +1692,6 @@ export function useMusicApp() {
       showNotification(t('匯出失敗：{msg}', { msg: e?.message || e }), 'error')
     }
   }
-
-  /** 歸一化歌名用於比對：去括號註記、去標點空白、轉小寫 */
-  const normalizeTitle = (text: string) =>
-    String(text || '')
-      .toLowerCase()
-      .replace(/[（([【].*?[)）\]】]/g, '')
-      .replace(/[\s\-_·・,，.。!！?？'"'"、/\\|&+]/g, '')
 
   /**
    * 匯入歌單到收藏。

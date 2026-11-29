@@ -17,6 +17,7 @@ import {
   getWhyMusicLyric,
   getWhyMusicPic,
   recommendWhyMusic,
+  getRecommendCaption,
   RECOMMEND_CATEGORIES,
   DEFAULT_CATEGORY,
   jsonResponse,
@@ -214,7 +215,9 @@ async function handleApi(pathname, request, url, env) {
       // 不帶就是 0（舊版插件），那就只有「一天一換」那條。
       const seed = url.searchParams.get('seed') || '0'
       return jsonResponse({
-        category, data: await recommendWhyMusic(category, limit, seed),
+        category,
+        caption: getRecommendCaption(category),
+        data: await recommendWhyMusic(category, limit, seed),
       })
     }
 

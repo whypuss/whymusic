@@ -187,11 +187,41 @@ const GD_BITRATE = 320
 // 粵語兩種都要：叱咤榜有 1000 首，光看原順序只會看到最近幾週發行的，那些真正
 // 紅的粵語歌反而看不到。
 const GD_CATEGORIES = {
-  hot: { list: '3778678', orders: ['chart'] },          // 熱歌榜（每小時更新，跨語種總熱門）
-  cantonese: { list: '5097494848', orders: ['chart', 'pop'] }, // 叱咤903 —— 唯一還在更新的粵語榜
-  cpop: { list: '3779629', orders: ['chart'] },         // 新歌榜（華語為主，每天更新）
-  kpop: { list: '745956260', orders: ['chart'] },       // 韓語榜（每天更新）
-  western: { list: '2809513713', orders: ['chart'] },   // 歐美熱歌榜（每天更新）
+  hot: {
+    caption: '網易雲熱歌榜',
+    list: '3778678',
+    orders: ['chart'],
+    fallbackQueries: ['周杰倫', '陳奕迅', '鄧紫棋', 'Taylor Swift', 'IU', '流行熱歌'],
+  },
+  cantonese: {
+    caption: '香港叱咤903專業推介（最新＋熱門）',
+    list: '5097494848',
+    orders: ['chart', 'pop'],
+    fallbackQueries: ['陳奕迅', '張敬軒', 'Beyond', '林家謙', '張學友', '容祖兒'],
+  },
+  cpop: {
+    caption: '網易雲新歌榜',
+    list: '3779629',
+    orders: ['chart'],
+    fallbackQueries: ['周杰倫', '林俊傑', '鄧紫棋', '五月天', '告五人', '薛之謙'],
+  },
+  kpop: {
+    caption: '網易雲韓語榜',
+    list: '745956260',
+    orders: ['chart'],
+    fallbackQueries: ['IU', 'BLACKPINK', 'NewJeans', 'aespa', 'BTS', 'BIGBANG'],
+  },
+  western: {
+    caption: '網易雲歐美熱歌榜',
+    list: '2809513713',
+    orders: ['chart'],
+    fallbackQueries: ['Taylor Swift', 'The Weeknd', 'Coldplay', 'Bruno Mars', 'Ed Sheeran', 'Adele'],
+  },
+}
+
+function getRecommendCaption(category = DEFAULT_CATEGORY) {
+  const cat = GD_CATEGORIES[category] || GD_CATEGORIES[DEFAULT_CATEGORY]
+  return cat.caption || ''
 }
 
 /**
@@ -249,6 +279,11 @@ async function gdRequest(types, params) {
     },
   })
   const text = await response.text()
+  if (response.status === 429 || response.status === 503) {
+    throw new Error(
+      `GD Music 上游頻率限制或暫時不可用 (HTTP ${response.status}，GD API 限制 5 分鐘 50 次)`,
+    )
+  }
   let data
   try {
     data = JSON.parse(text)
@@ -314,7 +349,7 @@ function gdNormalizeSong(raw, fallbackSource) {
     ? raw.artist.filter(Boolean).join(' / ')
     : String(raw.artist || '')
   return {
-    id: String(raw.url_id || raw.id || ''),
+    id: String(raw.id || raw.url_id || ''),
     title: String(raw.name || ''),
     artist,
     album: String(raw.album || ''),
@@ -413,12 +448,17 @@ async function searchWhyMusic(keyword, page = 1, count = 20) {
 
 async function getGdUrl(songId, source, bitrate = GD_BITRATE) {
   const data = await gdRequest('url', { source, id: songId, br: String(bitrate) })
-  return data?.url || ''
+  return {
+    url: data?.url || '',
+    br: Number(data?.br) || 0,
+  }
 }
 
 /** 取單一子源的播放 URL：audiomack 走自家 OAuth，其餘經 GD 上游 */
 async function getWhySubSourceUrl(songId, source, bitrate = GD_BITRATE) {
-  if (source === AUDIOMACK_SOURCE) return await getAudiomackMedia(songId)
+  if (source === AUDIOMACK_SOURCE) {
+    return { url: await getAudiomackMedia(songId), br: 0 }
+  }
   return await getGdUrl(songId, source, bitrate)
 }
 
@@ -434,10 +474,18 @@ async function resolveWhyMusicUrl({ id, source, bitrate, title, artist, exclude 
   // 那種情況只有前端知道，所以要讓它把壞掉的子源排除後重新解析。
   const skip = new Set(Array.isArray(exclude) ? exclude : [])
   const primary = source || WHY_SOURCES[0]
+  const targetBitrate = bitrate || GD_BITRATE
   if (id && !skip.has(primary)) {
     try {
-      const direct = await getWhySubSourceUrl(id, primary, bitrate)
-      if (direct) return { url: direct, source: primary, id }
+      const direct = await getWhySubSourceUrl(id, primary, targetBitrate)
+      if (direct?.url) {
+        return {
+          url: direct.url,
+          source: primary,
+          id,
+          bitrate: direct.br > 0 ? direct.br : targetBitrate,
+        }
+      }
     } catch (err) {
       console.error(`[why] url failed ${primary}/${id}: ${err.message}`)
     }
@@ -453,8 +501,16 @@ async function resolveWhyMusicUrl({ id, source, bitrate, title, artist, exclude 
       const list = await searchWhySubSource(candidateSource, keyword, 1, 5)
       for (const candidate of list.slice(0, 3)) {
         if (!candidate.id || !gdIsSameSong(candidate, { title, artist })) continue
-        const url = await getWhySubSourceUrl(candidate.id, candidateSource, bitrate)
-        if (url) return { url, source: candidateSource, id: candidate.id, matched: candidate }
+        const hit = await getWhySubSourceUrl(candidate.id, candidateSource, targetBitrate)
+        if (hit?.url) {
+          return {
+            url: hit.url,
+            source: candidateSource,
+            id: candidate.id,
+            bitrate: hit.br > 0 ? hit.br : targetBitrate,
+            matched: candidate,
+          }
+        }
       }
     } catch (err) {
       console.error(`[why] fallback search failed on ${candidateSource}: ${err.message}`)
@@ -663,6 +719,50 @@ function dailyShuffle(list, limit, seedKey = '') {
   return arr.slice(0, limit)
 }
 
+/**
+ * 抓取榜單曲目清單（優先直連網易雲並展開 trackIds，失敗才退回 GD playlist）。
+ * 1) 網易雲 /api/v6/playlist/detail 完全不消耗 GD 5 分鐘 50 次配額，且可透過
+ *    NETEASE_HOSTS 三主機輪替繞開出口 IP 限流。
+ * 2) 非官方大歌單（如叱咤903）detail 只回前 10 首 tracks，需把 trackIds
+ *    以每批 100 首（上限 200 首）送進 /api/v3/song/detail 補齊完整曲目與 pop 熱度。
+ */
+async function fetchPlaylistTracks(listId) {
+  try {
+    const data = await neteaseFetch(`/api/v6/playlist/detail?id=${encodeURIComponent(listId)}&n=1000`)
+    const playlist = data?.playlist || {}
+    let tracks = Array.isArray(playlist.tracks) ? playlist.tracks : []
+    const trackIds = Array.isArray(playlist.trackIds) ? playlist.trackIds : []
+    if (trackIds.length > tracks.length && tracks.length < 200) {
+      const existing = new Set(tracks.map(t => String(t?.id || '')).filter(Boolean))
+      const needed = []
+      for (const entry of trackIds) {
+        const tid = String(entry?.id || entry || '')
+        if (!tid || existing.has(tid)) continue
+        existing.add(tid)
+        needed.push(tid)
+        if (tracks.length + needed.length >= 200) break
+      }
+      for (let i = 0; i < needed.length; i += 100) {
+        const chunk = needed.slice(i, i + 100)
+        try {
+          const cParam = encodeURIComponent(JSON.stringify(chunk.map(id => ({ id }))))
+          const detail = await neteaseFetch(`/api/v3/song/detail?c=${cParam}`)
+          if (Array.isArray(detail?.songs) && detail.songs.length > 0) {
+            tracks = tracks.concat(detail.songs)
+          }
+        } catch (err) {
+          console.warn(`[why] song/detail chunk failed for list ${listId}:`, err?.message)
+        }
+      }
+    }
+    if (tracks.length > 0) return tracks
+  } catch (err) {
+    console.warn(`[why] netease playlist ${listId} failed, fallback to GD:`, err?.message)
+  }
+  const data = await gdRequest('playlist', { source: 'netease', id: listId })
+  return data?.playlist?.tracks || []
+}
+
 async function recommendWhyMusic(category = DEFAULT_CATEGORY, limit = 40, seed = '0') {
   const cat = GD_CATEGORIES[category] || GD_CATEGORIES[DEFAULT_CATEGORY]
   const orders = cat.orders || ['chart']
@@ -672,8 +772,12 @@ async function recommendWhyMusic(category = DEFAULT_CATEGORY, limit = 40, seed =
   const cached = gdCacheGet(cacheKey)
   if (cached !== undefined) return cached
 
-  const data = await gdRequest('playlist', { source: 'netease', id: cat.list })
-  const tracks = data?.playlist?.tracks || []
+  let tracks = []
+  try {
+    tracks = await fetchPlaylistTracks(cat.list)
+  } catch (err) {
+    console.warn(`[why] fetchPlaylistTracks failed for ${category}:`, err?.message)
+  }
 
   // 每種順序各排一份，再輪流取一首交錯合併、同名同歌手去重。
   // 交錯而非串接：串接的話 limit 會被第一種順序吃光，第二種等於沒接上。
@@ -694,8 +798,39 @@ async function recommendWhyMusic(category = DEFAULT_CATEGORY, limit = 40, seed =
       merged.push(item)
     }
   }
+
+  // 若榜單上游全面失敗或回空，最後退回依分類保底關鍵字搜尋並交錯合併，避免該分類完全取不到歌
+  if (merged.length === 0 && Array.isArray(cat.fallbackQueries)) {
+    const targetPool = Math.max(limit, 40)
+    const fallbackBuckets = []
+    let collectedCount = 0
+    for (const q of cat.fallbackQueries) {
+      if (fallbackBuckets.length >= 2 && collectedCount >= targetPool) break
+      try {
+        const list = await searchWhyMusic(q, 1, 20)
+        if (list.length > 0) {
+          fallbackBuckets.push(list)
+          collectedCount += list.length
+        }
+      } catch (err) {
+        console.warn(`[why] recommend keyword fallback "${q}" failed:`, err?.message)
+      }
+    }
+    const maxFallbackLen = Math.max(0, ...fallbackBuckets.map(b => b.length))
+    for (let idx = 0; idx < maxFallbackLen; idx++) {
+      for (const bucket of fallbackBuckets) {
+        const item = bucket[idx]
+        if (!item) continue
+        const key = `${gdNormalizeName(item.title)}::${gdNormalizeName(item.artist)}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        merged.push(item)
+      }
+    }
+  }
+
   const out = dailyShuffle(merged, limit, `${cat.list}:${seed}`)
-  gdCacheSet(cacheKey, out, GD_TTL.playlist)
+  if (out.length > 0) gdCacheSet(cacheKey, out, GD_TTL.playlist)
   return out
 }
 
@@ -708,6 +843,7 @@ export {
   getWhyMusicLyric,
   getWhyMusicPic,
   recommendWhyMusic,
+  getRecommendCaption,
   RECOMMEND_CATEGORIES,
   DEFAULT_CATEGORY,
   audiomackContainerToWhyItem,

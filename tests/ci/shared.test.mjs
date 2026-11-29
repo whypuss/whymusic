@@ -16,6 +16,14 @@ import {
   validateSyncPayload,
 } from '../../packages/web/shared/sync.js'
 import { createWebdavHandler } from '../../packages/web/scripts/webdav.mjs'
+import {
+  RECOMMEND_CATEGORIES,
+  DEFAULT_CATEGORY,
+  getRecommendCaption,
+  recommendWhyMusic,
+  resolveWhyMusicUrl,
+  searchWhyMusic,
+} from '../../packages/web/worker/why.js'
 
 describe('proxy-guard SSRF 防護', () => {
   it('封鎖 IPv4 與 IPv6 私有/保留網段', () => {
@@ -214,5 +222,24 @@ describe('WebDAV 唯讀門面契約', () => {
     assert.equal(rProp.statusCode, 207)
     assert.match(rProp.body, /multistatus/)
     assert.match(rProp.body, /Kpop/)
+  })
+})
+
+describe('推薦分類與說明契約', () => {
+  it('包含五大分類並回傳非空來源說明，未知分類回退預設', () => {
+    assert.equal(DEFAULT_CATEGORY, 'cantonese')
+    assert.deepEqual(RECOMMEND_CATEGORIES, ['hot', 'cantonese', 'cpop', 'kpop', 'western'])
+    for (const cat of RECOMMEND_CATEGORIES) {
+      const caption = getRecommendCaption(cat)
+      assert.equal(typeof caption, 'string')
+      assert.ok(caption.length > 0, `分類 ${cat} 應有非空 caption`)
+    }
+    assert.equal(getRecommendCaption('unknown-cat'), getRecommendCaption(DEFAULT_CATEGORY))
+  })
+
+  it('worker/why.js 匯出完整的推薦、搜尋與解析函式契約', () => {
+    assert.equal(typeof recommendWhyMusic, 'function')
+    assert.equal(typeof resolveWhyMusicUrl, 'function')
+    assert.equal(typeof searchWhyMusic, 'function')
   })
 })
